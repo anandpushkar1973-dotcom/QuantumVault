@@ -8,3 +8,6 @@ edition = "2021"
 [dependencies]
 fuser = { version = "0.15", default-features = false }
 libc = "0.2"
+
+[build-dependencies]
+cc = "1.12.0"
