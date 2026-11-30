@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+mod crypto;
+
 use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData,
     ReplyDirectory, ReplyEntry, Request,
