@@ -2,79 +2,201 @@
 mod crypto;
 
 use fuser::{
-    FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData,
-    ReplyDirectory, ReplyEntry, Request,
+    FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyWrite, Request, TimeOrNow,
 };
-use libc::ENOENT;
+use libc::{EEXIST, ENOENT};
+use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 const TTL: Duration = Duration::from_secs(1);
-const HELLO_CONTENT: &str = "Hello World\n";
+const ROOT: u64 = 1;
 
-fn dir_attr() -> FileAttr {
-    FileAttr {
-        ino: 1, size: 0, blocks: 0,
-        atime: UNIX_EPOCH, mtime: UNIX_EPOCH, ctime: UNIX_EPOCH, crtime: UNIX_EPOCH,
-        kind: FileType::Directory, perm: 0o755, nlink: 2,
-        uid: 1000, gid: 1000, rdev: 0, flags: 0, blksize: 512,
-    }
+struct VFile {
+    name: String,
+    data: Vec<u8>,
 }
 
-fn file_attr() -> FileAttr {
-    FileAttr {
-        ino: 2, size: HELLO_CONTENT.len() as u64, blocks: 1,
-        atime: UNIX_EPOCH, mtime: UNIX_EPOCH, ctime: UNIX_EPOCH, crtime: UNIX_EPOCH,
-        kind: FileType::RegularFile, perm: 0o644, nlink: 1,
-        uid: 1000, gid: 1000, rdev: 0, flags: 0, blksize: 512,
-    }
+struct VaultFS {
+    files: HashMap<u64, VFile>,
+    next_ino: u64,
 }
 
-struct VaultFS;
+impl VaultFS {
+    fn new() -> Self {
+        VaultFS { files: HashMap::new(), next_ino: 2 }
+    }
+
+    fn attr(ino: u64, kind: FileType, size: u64) -> FileAttr {
+        let now = SystemTime::now();
+        FileAttr {
+            ino,
+            size,
+            blocks: (size + 511) / 512,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            crtime: now,
+            kind,
+            perm: if kind == FileType::Directory { 0o755 } else { 0o644 },
+            nlink: if kind == FileType::Directory { 2 } else { 1 },
+            uid: unsafe { libc::getuid() },
+            gid: unsafe { libc::getgid() },
+            rdev: 0,
+            flags: 0,
+            blksize: 512,
+        }
+    }
+
+    fn file_attr(&self, ino: u64) -> Option<FileAttr> {
+        self.files
+            .get(&ino)
+            .map(|f| Self::attr(ino, FileType::RegularFile, f.data.len() as u64))
+    }
+
+    fn find_by_name(&self, name: &str) -> Option<u64> {
+        self.files.iter().find(|(_, f)| f.name == name).map(|(i, _)| *i)
+    }
+}
 
 impl Filesystem for VaultFS {
-    // Koi naam dhoondhna (jaise ls ya cat karte waqt)
+    // Naam se file dhoondhna
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        if parent == 1 && name.to_str() == Some("hello.txt") {
-            reply.entry(&TTL, &file_attr(), 0);
-        } else {
+        if parent != ROOT {
             reply.error(ENOENT);
+            return;
+        }
+        let name = name.to_string_lossy();
+        match self.find_by_name(&name) {
+            Some(ino) => reply.entry(&TTL, &self.file_attr(ino).unwrap(), 0),
+            None => reply.error(ENOENT),
         }
     }
 
-    // File/folder ki jaankari (size, permissions)
+    // File ya folder ki jaankari
     fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
-        match ino {
-            1 => reply.attr(&TTL, &dir_attr()),
-            2 => reply.attr(&TTL, &file_attr()),
-            _ => reply.error(ENOENT),
+        if ino == ROOT {
+            reply.attr(&TTL, &Self::attr(ROOT, FileType::Directory, 0));
+        } else if let Some(a) = self.file_attr(ino) {
+            reply.attr(&TTL, &a);
+        } else {
+            reply.error(ENOENT);
         }
     }
 
-    // File ka content padhna
-    fn read(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, _size: u32,
-            _flags: i32, _lock: Option<u64>, reply: ReplyData) {
-        if ino == 2 {
-            reply.data(&HELLO_CONTENT.as_bytes()[offset as usize..]);
+    // File ka size badalna (jaise purani file ko khaali karke dobara likhna)
+    fn setattr(
+        &mut self, _req: &Request, ino: u64, _mode: Option<u32>, _uid: Option<u32>,
+        _gid: Option<u32>, size: Option<u64>, _atime: Option<TimeOrNow>,
+        _mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, _fh: Option<u64>,
+        _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>, _flags: Option<u32>, reply: ReplyAttr,
+    ) {
+        if ino == ROOT {
+            reply.attr(&TTL, &Self::attr(ROOT, FileType::Directory, 0));
+            return;
+        }
+        if let Some(f) = self.files.get_mut(&ino) {
+            if let Some(s) = size {
+                f.data.resize(s as usize, 0);
+            }
         } else {
             reply.error(ENOENT);
+            return;
+        }
+        reply.attr(&TTL, &self.file_attr(ino).unwrap());
+    }
+
+    // Nayi file banana
+    fn create(
+        &mut self, _req: &Request, parent: u64, name: &OsStr, _mode: u32, _umask: u32,
+        _flags: i32, reply: ReplyCreate,
+    ) {
+        if parent != ROOT {
+            reply.error(ENOENT);
+            return;
+        }
+        let name = name.to_string_lossy().to_string();
+        if self.find_by_name(&name).is_some() {
+            reply.error(EEXIST);
+            return;
+        }
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        self.files.insert(ino, VFile { name, data: Vec::new() });
+        reply.created(&TTL, &self.file_attr(ino).unwrap(), 0, 0, 0);
+    }
+
+    // File mein likhna
+    fn write(
+        &mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, data: &[u8],
+        _write_flags: u32, _flags: i32, _lock_owner: Option<u64>, reply: ReplyWrite,
+    ) {
+        match self.files.get_mut(&ino) {
+            Some(f) => {
+                let start = offset as usize;
+                let end = start + data.len();
+                if f.data.len() < end {
+                    f.data.resize(end, 0);
+                }
+                f.data[start..end].copy_from_slice(data);
+                reply.written(data.len() as u32);
+            }
+            None => reply.error(ENOENT),
+        }
+    }
+
+    // File padhna
+    fn read(
+        &mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, size: u32,
+        _flags: i32, _lock_owner: Option<u64>, reply: ReplyData,
+    ) {
+        match self.files.get(&ino) {
+            Some(f) => {
+                let start = (offset as usize).min(f.data.len());
+                let end = (start + size as usize).min(f.data.len());
+                reply.data(&f.data[start..end]);
+            }
+            None => reply.error(ENOENT),
+        }
+    }
+
+    // File hatana
+    fn unlink(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        if parent != ROOT {
+            reply.error(ENOENT);
+            return;
+        }
+        let name = name.to_string_lossy();
+        match self.find_by_name(&name) {
+            Some(ino) => {
+                self.files.remove(&ino);
+                reply.ok();
+            }
+            None => reply.error(ENOENT),
         }
     }
 
     // Folder ke andar ki list (ls ke liye)
-    fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64,
-               mut reply: ReplyDirectory) {
-        if ino != 1 {
+    fn readdir(
+        &mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory,
+    ) {
+        if ino != ROOT {
             reply.error(ENOENT);
             return;
         }
-        let entries = [
-            (1, FileType::Directory, "."),
-            (1, FileType::Directory, ".."),
-            (2, FileType::RegularFile, "hello.txt"),
+        let mut entries: Vec<(u64, FileType, String)> = vec![
+            (ROOT, FileType::Directory, ".".to_string()),
+            (ROOT, FileType::Directory, "..".to_string()),
         ];
-        for (i, e) in entries.iter().enumerate().skip(offset as usize) {
-            if reply.add(e.0, (i + 1) as i64, e.1, e.2) {
+        let mut inos: Vec<&u64> = self.files.keys().collect();
+        inos.sort();
+        for i in inos {
+            entries.push((*i, FileType::RegularFile, self.files[i].name.clone()));
+        }
+        for (idx, e) in entries.iter().enumerate().skip(offset as usize) {
+            if reply.add(e.0, (idx + 1) as i64, e.1, &e.2) {
                 break;
             }
         }
@@ -84,6 +206,6 @@ impl Filesystem for VaultFS {
 
 fn main() {
     let mountpoint = std::env::args().nth(1).expect("Usage: fuse-vault <mountpoint>");
-    let options = vec![MountOption::RO, MountOption::FSName("quantumvault".to_string())];
-    fuser::mount2(VaultFS, mountpoint, &options).unwrap();
+    let options = vec![MountOption::FSName("quantumvault".to_string())];
+    fuser::mount2(VaultFS::new(), mountpoint, &options).unwrap();
 }
