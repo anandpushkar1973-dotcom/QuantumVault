@@ -5,9 +5,13 @@ use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData,
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyWrite, Request, TimeOrNow,
 };
-use libc::{EEXIST, ENOENT};
+use libc::{EEXIST, EIO, ENOENT};
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 const TTL: Duration = Duration::from_secs(1);
@@ -15,17 +19,19 @@ const ROOT: u64 = 1;
 
 struct VFile {
     name: String,
-    data: Vec<u8>,
+    data: Vec<u8>, // RAM (Random Access Memory) mein asli (plain) data
 }
 
 struct VaultFS {
     files: HashMap<u64, VFile>,
     next_ino: u64,
+    key: [u8; crypto::KEY_LEN],
+    store_dir: PathBuf, // yahan encrypted files disk par jayengi
 }
 
 impl VaultFS {
-    fn new() -> Self {
-        VaultFS { files: HashMap::new(), next_ino: 2 }
+    fn new(key: [u8; crypto::KEY_LEN], store_dir: PathBuf) -> Self {
+        VaultFS { files: HashMap::new(), next_ino: 2, key, store_dir }
     }
 
     fn attr(ino: u64, kind: FileType, size: u64) -> FileAttr {
@@ -57,6 +63,14 @@ impl VaultFS {
 
     fn find_by_name(&self, name: &str) -> Option<u64> {
         self.files.iter().find(|(_, f)| f.name == name).map(|(i, _)| *i)
+    }
+
+    // Poori file ko encrypt karke disk par likhta hai
+    fn persist(&self, ino: u64) -> Result<(), String> {
+        let f = self.files.get(&ino).ok_or("file nahi mili")?;
+        let enc = crypto::encrypt(&self.key, &f.data)?;
+        let path = self.store_dir.join(format!("{}.enc", f.name));
+        fs::write(path, &enc).map_err(|e| e.to_string())
     }
 }
 
@@ -97,13 +111,19 @@ impl Filesystem for VaultFS {
             reply.attr(&TTL, &Self::attr(ROOT, FileType::Directory, 0));
             return;
         }
-        if let Some(f) = self.files.get_mut(&ino) {
-            if let Some(s) = size {
-                f.data.resize(s as usize, 0);
-            }
-        } else {
+        if !self.files.contains_key(&ino) {
             reply.error(ENOENT);
             return;
+        }
+        if let Some(s) = size {
+            if let Some(f) = self.files.get_mut(&ino) {
+                f.data.resize(s as usize, 0);
+            }
+            if let Err(e) = self.persist(ino) {
+                eprintln!("encrypt/save error: {}", e);
+                reply.error(EIO);
+                return;
+            }
         }
         reply.attr(&TTL, &self.file_attr(ino).unwrap());
     }
@@ -125,10 +145,16 @@ impl Filesystem for VaultFS {
         let ino = self.next_ino;
         self.next_ino += 1;
         self.files.insert(ino, VFile { name, data: Vec::new() });
+        if let Err(e) = self.persist(ino) {
+            eprintln!("encrypt/save error: {}", e);
+            self.files.remove(&ino);
+            reply.error(EIO);
+            return;
+        }
         reply.created(&TTL, &self.file_attr(ino).unwrap(), 0, 0, 0);
     }
 
-    // File mein likhna
+    // File mein likhna: pehle RAM mein, phir encrypt karke disk par
     fn write(
         &mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, data: &[u8],
         _write_flags: u32, _flags: i32, _lock_owner: Option<u64>, reply: ReplyWrite,
@@ -141,13 +167,22 @@ impl Filesystem for VaultFS {
                     f.data.resize(end, 0);
                 }
                 f.data[start..end].copy_from_slice(data);
-                reply.written(data.len() as u32);
             }
-            None => reply.error(ENOENT),
+            None => {
+                reply.error(ENOENT);
+                return;
+            }
+        }
+        match self.persist(ino) {
+            Ok(()) => reply.written(data.len() as u32),
+            Err(e) => {
+                eprintln!("encrypt/save error: {}", e);
+                reply.error(EIO);
+            }
         }
     }
 
-    // File padhna
+    // File padhna (abhi RAM se; disk se decrypt karke padhna kal hoga)
     fn read(
         &mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, size: u32,
         _flags: i32, _lock_owner: Option<u64>, reply: ReplyData,
@@ -162,7 +197,7 @@ impl Filesystem for VaultFS {
         }
     }
 
-    // File hatana
+    // File hatana (disk wali encrypted file bhi hat jati hai)
     fn unlink(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         if parent != ROOT {
             reply.error(ENOENT);
@@ -171,7 +206,9 @@ impl Filesystem for VaultFS {
         let name = name.to_string_lossy();
         match self.find_by_name(&name) {
             Some(ino) => {
-                self.files.remove(&ino);
+                if let Some(f) = self.files.remove(&ino) {
+                    let _ = fs::remove_file(self.store_dir.join(format!("{}.enc", f.name)));
+                }
                 reply.ok();
             }
             None => reply.error(ENOENT),
@@ -204,8 +241,36 @@ impl Filesystem for VaultFS {
     }
 }
 
+// Temporary key: ~/.quantumvault_key file se leta hai, nahi hai to random bana deta hai
+fn load_or_create_key() -> [u8; crypto::KEY_LEN] {
+    let home = std::env::var("HOME").expect("HOME folder nahi mila");
+    let path = PathBuf::from(home).join(".quantumvault_key");
+    let mut key = [0u8; crypto::KEY_LEN];
+    if path.exists() {
+        let bytes = fs::read(&path).expect("key file padh nahi paya");
+        if bytes.len() != crypto::KEY_LEN {
+            panic!("key file ki length galat hai");
+        }
+        key.copy_from_slice(&bytes);
+    } else {
+        fs::File::open("/dev/urandom")
+            .expect("/dev/urandom nahi khula")
+            .read_exact(&mut key)
+            .expect("random bytes nahi mile");
+        fs::write(&path, key).expect("key file likh nahi paya");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .expect("key file ki permission set nahi hui");
+    }
+    key
+}
+
 fn main() {
     let mountpoint = std::env::args().nth(1).expect("Usage: fuse-vault <mountpoint>");
+    let home = std::env::var("HOME").expect("HOME folder nahi mila");
+    let store_dir = PathBuf::from(home).join("vault_store");
+    fs::create_dir_all(&store_dir).expect("vault_store folder nahi bana");
+
+    let key = load_or_create_key();
     let options = vec![MountOption::FSName("quantumvault".to_string())];
-    fuser::mount2(VaultFS::new(), mountpoint, &options).unwrap();
+    fuser::mount2(VaultFS::new(key, store_dir), mountpoint, &options).unwrap();
 }
