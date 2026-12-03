@@ -33,6 +33,45 @@ impl VaultFS {
     fn new(key: [u8; crypto::KEY_LEN], store_dir: PathBuf) -> Self {
         VaultFS { files: HashMap::new(), next_ino: 2, key, store_dir }
     }
+            // Disk se encrypted files uthakar decrypt karta hai
+    fn load_existing(&mut self) {
+        let entries = match fs::read_dir(&self.store_dir) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("vault_store nahi padh paya: {}", e);
+                return;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let fname = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            // Sirf .enc wali files lo, aur naam se .enc hata do
+            let name = match fname.strip_suffix(".enc") {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            let enc = match fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("SKIP {}: padh nahi paya ({})", fname, e);
+                    continue;
+                }
+            };
+            match crypto::decrypt(&self.key, &enc) {
+                Ok(plain) => {
+                    println!("decrypted: {}", name);
+                    let ino = self.next_ino;
+                    self.next_ino += 1;
+                    self.files.insert(ino, VFile { name, data: plain });
+                }
+                Err(e) => eprintln!("SKIP {}: {}", fname, e),
+            }
+        }
+    }
+    
 
     fn attr(ino: u64, kind: FileType, size: u64) -> FileAttr {
         let now = SystemTime::now();
@@ -272,5 +311,7 @@ fn main() {
 
     let key = load_or_create_key();
     let options = vec![MountOption::FSName("quantumvault".to_string())];
-    fuser::mount2(VaultFS::new(key, store_dir), mountpoint, &options).unwrap();
+        let mut vault = VaultFS::new(key, store_dir);
+    vault.load_existing();
+    fuser::mount2(vault, mountpoint, &options).unwrap();
 }
