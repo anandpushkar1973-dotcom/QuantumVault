@@ -32,6 +32,15 @@ Also needed: Rust (from rustup.rs) and liboqs installed on the system.
 
 ## Build and test
 
+Run everything from the project root:
+
+```
+make test
+make build
+```
+
+Or run each part separately:
+
 C library:
 
 ```
