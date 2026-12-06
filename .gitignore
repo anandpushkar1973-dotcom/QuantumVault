@@ -8,3 +8,4 @@ cd ~/quantumvault
 echo "*.o" >> .gitignore
 crypto/test_crypto
 target/
+crypto/dilithium_demo
