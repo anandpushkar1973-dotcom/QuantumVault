@@ -1,14 +1,21 @@
 fn main() {
-    // C file ko compile karke ek library (libvault_crypto.a) banata hai
+    // C files ko compile karke ek library (libvault_crypto.a) banata hai
     cc::Build::new()
         .file("../crypto/vault_crypto.c")
+        .file("../crypto/vault_sign.c")
         .include("../crypto")
         .compile("vault_crypto");
 
-    // OpenSSL ki crypto library bhi jodo (AES-256-GCM ke liye)
+    // Libraries ka order zaroori hai: oqs pehle, crypto uske baad
+    println!("cargo:rustc-link-search=native=/usr/local/lib");
+    println!("cargo:rustc-link-lib=oqs");
     println!("cargo:rustc-link-lib=crypto");
+    println!("cargo:rustc-link-lib=pthread");
+    println!("cargo:rustc-link-lib=m");
 
     // Agar C file badle, to dobara compile karo
     println!("cargo:rerun-if-changed=../crypto/vault_crypto.c");
     println!("cargo:rerun-if-changed=../crypto/vault_crypto.h");
+    println!("cargo:rerun-if-changed=../crypto/vault_sign.c");
+    println!("cargo:rerun-if-changed=../crypto/vault_sign.h");
 }

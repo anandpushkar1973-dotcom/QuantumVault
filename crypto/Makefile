@@ -1,17 +1,24 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -O2
-LIBS = -lcrypto
+LIBS = -loqs -lcrypto -lpthread -lm
 
-all: test_crypto
+all: test_crypto test_sign
 
 vault_crypto.o: vault_crypto.c vault_crypto.h
 	$(CC) $(CFLAGS) -c vault_crypto.c -o vault_crypto.o
 
+vault_sign.o: vault_sign.c vault_sign.h
+	$(CC) $(CFLAGS) -c vault_sign.c -o vault_sign.o
+
 test_crypto: test_crypto.c vault_crypto.o
 	$(CC) $(CFLAGS) test_crypto.c vault_crypto.o -o test_crypto $(LIBS)
 
-test: test_crypto
+test_sign: test_sign.c vault_sign.o
+	$(CC) $(CFLAGS) test_sign.c vault_sign.o -o test_sign $(LIBS)
+
+test: test_crypto test_sign
 	./test_crypto
+	./test_sign
 
 clean:
-	rm -f *.o test_crypto
+	rm -f *.o test_crypto test_sign

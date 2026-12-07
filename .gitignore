@@ -9,3 +9,4 @@ echo "*.o" >> .gitignore
 crypto/test_crypto
 target/
 crypto/dilithium_demo
+crypto/test_sign
