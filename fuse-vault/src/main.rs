@@ -1,6 +1,5 @@
 #[allow(dead_code)]
 mod crypto;
-
 #[allow(dead_code)]
 mod signature;
 
@@ -29,52 +28,20 @@ struct VaultFS {
     files: HashMap<u64, VFile>,
     next_ino: u64,
     key: [u8; crypto::KEY_LEN],
-    store_dir: PathBuf, // yahan encrypted files disk par jayengi
+    sig_pk: Vec<u8>, // signature check karne ki public key
+    sig_sk: Vec<u8>, // signature lagane ki secret key
+    store_dir: PathBuf, // yahan encrypted files aur signatures jayenge
 }
 
 impl VaultFS {
-    fn new(key: [u8; crypto::KEY_LEN], store_dir: PathBuf) -> Self {
-        VaultFS { files: HashMap::new(), next_ino: 2, key, store_dir }
+    fn new(
+        key: [u8; crypto::KEY_LEN],
+        sig_pk: Vec<u8>,
+        sig_sk: Vec<u8>,
+        store_dir: PathBuf,
+    ) -> Self {
+        VaultFS { files: HashMap::new(), next_ino: 2, key, sig_pk, sig_sk, store_dir }
     }
-            // Disk se encrypted files uthakar decrypt karta hai
-    fn load_existing(&mut self) {
-        let entries = match fs::read_dir(&self.store_dir) {
-            Ok(e) => e,
-            Err(e) => {
-                eprintln!("vault_store nahi padh paya: {}", e);
-                return;
-            }
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let fname = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
-            // Sirf .enc wali files lo, aur naam se .enc hata do
-            let name = match fname.strip_suffix(".enc") {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
-            let enc = match fs::read(&path) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("SKIP {}: padh nahi paya ({})", fname, e);
-                    continue;
-                }
-            };
-            match crypto::decrypt(&self.key, &enc) {
-                Ok(plain) => {
-                    println!("decrypted: {}", name);
-                    let ino = self.next_ino;
-                    self.next_ino += 1;
-                    self.files.insert(ino, VFile { name, data: plain });
-                }
-                Err(e) => eprintln!("SKIP {}: {}", fname, e),
-            }
-        }
-    }
-    
 
     fn attr(ino: u64, kind: FileType, size: u64) -> FileAttr {
         let now = SystemTime::now();
@@ -107,12 +74,69 @@ impl VaultFS {
         self.files.iter().find(|(_, f)| f.name == name).map(|(i, _)| *i)
     }
 
-    // Poori file ko encrypt karke disk par likhta hai
+    // File ko encrypt karta hai, uske upar signature lagata hai, dono disk par likhta hai
     fn persist(&self, ino: u64) -> Result<(), String> {
         let f = self.files.get(&ino).ok_or("file nahi mili")?;
         let enc = crypto::encrypt(&self.key, &f.data)?;
-        let path = self.store_dir.join(format!("{}.enc", f.name));
-        fs::write(path, &enc).map_err(|e| e.to_string())
+        let sig = signature::sign(&self.sig_sk, &enc)?;
+        let enc_path = self.store_dir.join(format!("{}.enc", f.name));
+        let sig_path = self.store_dir.join(format!("{}.sig", f.name));
+        fs::write(&enc_path, &enc).map_err(|e| e.to_string())?;
+        fs::write(&sig_path, &sig).map_err(|e| e.to_string())
+    }
+
+    // Disk se files uthata hai: pehle signature check, phir decrypt
+    fn load_existing(&mut self) {
+        let entries = match fs::read_dir(&self.store_dir) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("vault_store nahi padh paya: {}", e);
+                return;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let fname = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            // Sirf .enc wali files lo, aur naam se .enc hata do
+            let name = match fname.strip_suffix(".enc") {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            let enc = match fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("SKIP {}: padh nahi paya ({})", fname, e);
+                    continue;
+                }
+            };
+            // Is file ki signature file dhoondo
+            let sig_path = self.store_dir.join(format!("{}.sig", name));
+            let sig = match fs::read(&sig_path) {
+                Ok(s) => s,
+                Err(_) => {
+                    eprintln!("SKIP {}: signature file nahi mili", fname);
+                    continue;
+                }
+            };
+            // Pehle mohar check karo
+            if !signature::verify(&self.sig_pk, &enc, &sig) {
+                eprintln!("SKIP {}: signature galat (file badli hui hai)", fname);
+                continue;
+            }
+            // Mohar sahi hai, ab decrypt karo
+            match crypto::decrypt(&self.key, &enc) {
+                Ok(plain) => {
+                    println!("verified + decrypted: {}", name);
+                    let ino = self.next_ino;
+                    self.next_ino += 1;
+                    self.files.insert(ino, VFile { name, data: plain });
+                }
+                Err(e) => eprintln!("SKIP {}: {}", fname, e),
+            }
+        }
     }
 }
 
@@ -162,7 +186,7 @@ impl Filesystem for VaultFS {
                 f.data.resize(s as usize, 0);
             }
             if let Err(e) = self.persist(ino) {
-                eprintln!("encrypt/save error: {}", e);
+                eprintln!("encrypt/sign/save error: {}", e);
                 reply.error(EIO);
                 return;
             }
@@ -188,7 +212,7 @@ impl Filesystem for VaultFS {
         self.next_ino += 1;
         self.files.insert(ino, VFile { name, data: Vec::new() });
         if let Err(e) = self.persist(ino) {
-            eprintln!("encrypt/save error: {}", e);
+            eprintln!("encrypt/sign/save error: {}", e);
             self.files.remove(&ino);
             reply.error(EIO);
             return;
@@ -196,7 +220,7 @@ impl Filesystem for VaultFS {
         reply.created(&TTL, &self.file_attr(ino).unwrap(), 0, 0, 0);
     }
 
-    // File mein likhna: pehle RAM mein, phir encrypt karke disk par
+    // File mein likhna: pehle RAM mein, phir encrypt + sign karke disk par
     fn write(
         &mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, data: &[u8],
         _write_flags: u32, _flags: i32, _lock_owner: Option<u64>, reply: ReplyWrite,
@@ -218,13 +242,13 @@ impl Filesystem for VaultFS {
         match self.persist(ino) {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => {
-                eprintln!("encrypt/save error: {}", e);
+                eprintln!("encrypt/sign/save error: {}", e);
                 reply.error(EIO);
             }
         }
     }
 
-    // File padhna (abhi RAM se; disk se decrypt karke padhna kal hoga)
+    // File padhna (RAM se; disk se load hona vault shuru hote waqt ho chuka hai)
     fn read(
         &mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, size: u32,
         _flags: i32, _lock_owner: Option<u64>, reply: ReplyData,
@@ -239,7 +263,7 @@ impl Filesystem for VaultFS {
         }
     }
 
-    // File hatana (disk wali encrypted file bhi hat jati hai)
+    // File hatana (disk wali encrypted file aur uski signature dono hat jaati hain)
     fn unlink(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         if parent != ROOT {
             reply.error(ENOENT);
@@ -250,6 +274,7 @@ impl Filesystem for VaultFS {
             Some(ino) => {
                 if let Some(f) = self.files.remove(&ino) {
                     let _ = fs::remove_file(self.store_dir.join(format!("{}.enc", f.name)));
+                    let _ = fs::remove_file(self.store_dir.join(format!("{}.sig", f.name)));
                 }
                 reply.ok();
             }
@@ -283,7 +308,7 @@ impl Filesystem for VaultFS {
     }
 }
 
-// Temporary key: ~/.quantumvault_key file se leta hai, nahi hai to random bana deta hai
+// Encryption key: ~/.quantumvault_key se leta hai, nahi hai to random bana deta hai
 fn load_or_create_key() -> [u8; crypto::KEY_LEN] {
     let home = std::env::var("HOME").expect("HOME folder nahi mila");
     let path = PathBuf::from(home).join(".quantumvault_key");
@@ -306,6 +331,27 @@ fn load_or_create_key() -> [u8; crypto::KEY_LEN] {
     key
 }
 
+// Signing keys: ~/.quantumvault_sig_pk aur ~/.quantumvault_sig_sk se leta hai,
+// nahi hain to naya keypair bana deta hai
+fn load_or_create_sig_keys() -> (Vec<u8>, Vec<u8>) {
+    let home = std::env::var("HOME").expect("HOME folder nahi mila");
+    let pk_path = PathBuf::from(&home).join(".quantumvault_sig_pk");
+    let sk_path = PathBuf::from(&home).join(".quantumvault_sig_sk");
+    if pk_path.exists() && sk_path.exists() {
+        let pk = fs::read(&pk_path).expect("sig public key padh nahi paya");
+        let sk = fs::read(&sk_path).expect("sig secret key padh nahi paya");
+        return (pk, sk);
+    }
+    let (pk, sk) = signature::keypair().expect("signature keypair nahi bana");
+    fs::write(&pk_path, &pk).expect("sig public key likh nahi paya");
+    fs::write(&sk_path, &sk).expect("sig secret key likh nahi paya");
+    fs::set_permissions(&sk_path, fs::Permissions::from_mode(0o600))
+        .expect("sig secret key ki permission set nahi hui");
+    fs::set_permissions(&pk_path, fs::Permissions::from_mode(0o644))
+        .expect("sig public key ki permission set nahi hui");
+    (pk, sk)
+}
+
 fn main() {
     let mountpoint = std::env::args().nth(1).expect("Usage: fuse-vault <mountpoint>");
     let home = std::env::var("HOME").expect("HOME folder nahi mila");
@@ -313,8 +359,10 @@ fn main() {
     fs::create_dir_all(&store_dir).expect("vault_store folder nahi bana");
 
     let key = load_or_create_key();
+    let (sig_pk, sig_sk) = load_or_create_sig_keys();
     let options = vec![MountOption::FSName("quantumvault".to_string())];
-        let mut vault = VaultFS::new(key, store_dir);
+
+    let mut vault = VaultFS::new(key, sig_pk, sig_sk, store_dir);
     vault.load_existing();
     fuser::mount2(vault, mountpoint, &options).unwrap();
 }
