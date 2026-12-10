@@ -99,9 +99,9 @@ Done:
 - Writable FUSE drive (create, write, read, delete)
 - Transparent encryption on write
 - Decryption of stored files at startup, and tampered files are rejected
+- ML-DSA digital signatures: every stored file is signed, and the vault rejects files with a missing or wrong signature
 
 Planned:
-- Digital signatures with CRYSTALS-Dilithium
 - Real key management using Kyber instead of the temporary key file
 - Memory wiping with mlock and explicit_bzero
 - Command-line tool to create the vault and keys
