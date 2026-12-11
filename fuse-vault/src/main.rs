@@ -2,6 +2,8 @@
 mod crypto;
 #[allow(dead_code)]
 mod signature;
+#[allow(dead_code)]
+mod secure;
 
 use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData,

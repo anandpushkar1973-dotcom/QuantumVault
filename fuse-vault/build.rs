@@ -3,6 +3,7 @@ fn main() {
     cc::Build::new()
         .file("../crypto/vault_crypto.c")
         .file("../crypto/vault_sign.c")
+        .file("../crypto/vault_secure.c")
         .include("../crypto")
         .compile("vault_crypto");
 
@@ -18,4 +19,6 @@ fn main() {
     println!("cargo:rerun-if-changed=../crypto/vault_crypto.h");
     println!("cargo:rerun-if-changed=../crypto/vault_sign.c");
     println!("cargo:rerun-if-changed=../crypto/vault_sign.h");
+    println!("cargo:rerun-if-changed=../crypto/vault_secure.c");
+    println!("cargo:rerun-if-changed=../crypto/vault_secure.h");
 }
