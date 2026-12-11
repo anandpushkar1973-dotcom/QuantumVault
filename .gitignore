@@ -11,3 +11,4 @@ target/
 crypto/dilithium_demo
 crypto/test_sign
 crypto/test_secure
+crypto/test_secure
