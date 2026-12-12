@@ -100,11 +100,12 @@ Done:
 - Transparent encryption on write
 - Decryption of stored files at startup, and tampered files are rejected
 - ML-DSA digital signatures: every stored file is signed, and the vault rejects files with a missing or wrong signature
+- Encryption key and signing secret key are locked in RAM (mlock) and wiped when the vault stops
 
 Planned:
 - Real key management using Kyber instead of the temporary key file
-- Memory wiping with mlock and explicit_bzero
 - Command-line tool to create the vault and keys
+
 
 ## Known limitations
 
@@ -112,3 +113,5 @@ Planned:
 - The whole file is re-encrypted on every write, so it suits small files.
 - File names are not encrypted, only the contents.
 - Only one flat folder is supported (no subfolders yet).
+- Decrypted file contents in RAM are not locked or wiped, only the keys are
+- The key files are stored unencrypted in the home folder (permission 600)

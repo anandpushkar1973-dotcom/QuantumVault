@@ -1,15 +1,16 @@
 #[allow(dead_code)]
 mod crypto;
 #[allow(dead_code)]
-mod signature;
-#[allow(dead_code)]
 mod secure;
+#[allow(dead_code)]
+mod signature;
 
 use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData,
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyWrite, Request, TimeOrNow,
 };
 use libc::{EEXIST, EIO, ENOENT};
+use secure::SecretBytes;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -23,25 +24,20 @@ const ROOT: u64 = 1;
 
 struct VFile {
     name: String,
-    data: Vec<u8>, // RAM (Random Access Memory) mein asli (plain) data
+    data: Vec<u8>, // RAM mein asli (plain) data
 }
 
 struct VaultFS {
     files: HashMap<u64, VFile>,
     next_ino: u64,
-    key: [u8; crypto::KEY_LEN],
-    sig_pk: Vec<u8>, // signature check karne ki public key
-    sig_sk: Vec<u8>, // signature lagane ki secret key
-    store_dir: PathBuf, // yahan encrypted files aur signatures jayenge
+    key: SecretBytes,    // encryption key (RAM mein locked, band hote hi zero)
+    sig_pk: Vec<u8>,     // signature check karne ki public key (secret nahi hai)
+    sig_sk: SecretBytes, // signature lagane ki secret key (locked)
+    store_dir: PathBuf,  // yahan encrypted files aur signatures jayenge
 }
 
 impl VaultFS {
-    fn new(
-        key: [u8; crypto::KEY_LEN],
-        sig_pk: Vec<u8>,
-        sig_sk: Vec<u8>,
-        store_dir: PathBuf,
-    ) -> Self {
+    fn new(key: SecretBytes, sig_pk: Vec<u8>, sig_sk: SecretBytes, store_dir: PathBuf) -> Self {
         VaultFS { files: HashMap::new(), next_ino: 2, key, sig_pk, sig_sk, store_dir }
     }
 
@@ -79,8 +75,8 @@ impl VaultFS {
     // File ko encrypt karta hai, uske upar signature lagata hai, dono disk par likhta hai
     fn persist(&self, ino: u64) -> Result<(), String> {
         let f = self.files.get(&ino).ok_or("file nahi mili")?;
-        let enc = crypto::encrypt(&self.key, &f.data)?;
-        let sig = signature::sign(&self.sig_sk, &enc)?;
+        let enc = crypto::encrypt(self.key.as_slice(), &f.data)?;
+        let sig = signature::sign(self.sig_sk.as_slice(), &enc)?;
         let enc_path = self.store_dir.join(format!("{}.enc", f.name));
         let sig_path = self.store_dir.join(format!("{}.sig", f.name));
         fs::write(&enc_path, &enc).map_err(|e| e.to_string())?;
@@ -129,7 +125,7 @@ impl VaultFS {
                 continue;
             }
             // Mohar sahi hai, ab decrypt karo
-            match crypto::decrypt(&self.key, &enc) {
+            match crypto::decrypt(self.key.as_slice(), &enc) {
                 Ok(plain) => {
                     println!("verified + decrypted: {}", name);
                     let ino = self.next_ino;
@@ -310,39 +306,40 @@ impl Filesystem for VaultFS {
     }
 }
 
-// Encryption key: ~/.quantumvault_key se leta hai, nahi hai to random bana deta hai
-fn load_or_create_key() -> [u8; crypto::KEY_LEN] {
+// Encryption key: ~/.quantumvault_key se leta hai, nahi hai to random bana deta hai.
+// Key seedha SecretBytes mein jaati hai, taaki extra copy na bache.
+fn load_or_create_key() -> SecretBytes {
     let home = std::env::var("HOME").expect("HOME folder nahi mila");
     let path = PathBuf::from(home).join(".quantumvault_key");
-    let mut key = [0u8; crypto::KEY_LEN];
     if path.exists() {
         let bytes = fs::read(&path).expect("key file padh nahi paya");
         if bytes.len() != crypto::KEY_LEN {
             panic!("key file ki length galat hai");
         }
-        key.copy_from_slice(&bytes);
+        SecretBytes::from_vec(bytes)
     } else {
+        let mut key = vec![0u8; crypto::KEY_LEN];
         fs::File::open("/dev/urandom")
             .expect("/dev/urandom nahi khula")
             .read_exact(&mut key)
             .expect("random bytes nahi mile");
-        fs::write(&path, key).expect("key file likh nahi paya");
+        fs::write(&path, &key).expect("key file likh nahi paya");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
             .expect("key file ki permission set nahi hui");
+        SecretBytes::from_vec(key)
     }
-    key
 }
 
 // Signing keys: ~/.quantumvault_sig_pk aur ~/.quantumvault_sig_sk se leta hai,
-// nahi hain to naya keypair bana deta hai
-fn load_or_create_sig_keys() -> (Vec<u8>, Vec<u8>) {
+// nahi hain to naya keypair bana deta hai. Secret key SecretBytes mein jaati hai.
+fn load_or_create_sig_keys() -> (Vec<u8>, SecretBytes) {
     let home = std::env::var("HOME").expect("HOME folder nahi mila");
     let pk_path = PathBuf::from(&home).join(".quantumvault_sig_pk");
     let sk_path = PathBuf::from(&home).join(".quantumvault_sig_sk");
     if pk_path.exists() && sk_path.exists() {
         let pk = fs::read(&pk_path).expect("sig public key padh nahi paya");
         let sk = fs::read(&sk_path).expect("sig secret key padh nahi paya");
-        return (pk, sk);
+        return (pk, SecretBytes::from_vec(sk));
     }
     let (pk, sk) = signature::keypair().expect("signature keypair nahi bana");
     fs::write(&pk_path, &pk).expect("sig public key likh nahi paya");
@@ -351,7 +348,7 @@ fn load_or_create_sig_keys() -> (Vec<u8>, Vec<u8>) {
         .expect("sig secret key ki permission set nahi hui");
     fs::set_permissions(&pk_path, fs::Permissions::from_mode(0o644))
         .expect("sig public key ki permission set nahi hui");
-    (pk, sk)
+    (pk, SecretBytes::from_vec(sk))
 }
 
 fn main() {
@@ -362,9 +359,19 @@ fn main() {
 
     let key = load_or_create_key();
     let (sig_pk, sig_sk) = load_or_create_sig_keys();
-    let options = vec![MountOption::FSName("quantumvault".to_string())];
 
+    println!(
+        "keys locked in RAM: encryption key = {}, signing key = {}",
+        key.is_locked(),
+        sig_sk.is_locked()
+    );
+    if !key.is_locked() || !sig_sk.is_locked() {
+        eprintln!("WARNING: key memory lock nahi hui (ulimit -l check karo)");
+    }
+
+    let options = vec![MountOption::FSName("quantumvault".to_string())];
     let mut vault = VaultFS::new(key, sig_pk, sig_sk, store_dir);
     vault.load_existing();
+    // Unmount hone par vault drop hota hai, aur dono secret keys zero ho jaati hain
     fuser::mount2(vault, mountpoint, &options).unwrap();
 }

@@ -11,7 +11,11 @@ extern "C" {
 }
 
 /// Data ko encrypt karta hai. Output = IV + ciphertext + tag.
-pub fn encrypt(key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn encrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    if key.len() != KEY_LEN {
+        return Err("key ki length galat hai".to_string());
+    }
+
     let mut out = vec![0u8; data.len() + OVERHEAD];
     let n = unsafe { vault_encrypt(key.as_ptr(), data.as_ptr(), data.len(), out.as_mut_ptr()) };
     if n < 0 {
@@ -23,7 +27,11 @@ pub fn encrypt(key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Encrypted data ko wapas asli data banata hai.
 /// Galat key ya chhed-chhad hui ho to Err deta hai.
-pub fn decrypt(key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn decrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    if key.len() != KEY_LEN {
+        return Err("key ki length galat hai".to_string());
+    }
+    
     if data.len() < OVERHEAD {
         return Err("data bahut chhota hai".to_string());
     }
