@@ -351,11 +351,59 @@ fn load_or_create_sig_keys() -> (Vec<u8>, SecretBytes) {
     (pk, SecretBytes::from_vec(sk))
 }
 
-fn main() {
-    let mountpoint = std::env::args().nth(1).expect("Usage: fuse-vault <mountpoint>");
-    let home = std::env::var("HOME").expect("HOME folder nahi mila");
-    let store_dir = PathBuf::from(home).join("vault_store");
+fn home_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").expect("HOME folder nahi mila"))
+}
+
+fn store_path() -> PathBuf {
+    home_dir().join("vault_store")
+}
+
+fn print_help() {
+    println!("QuantumVault: post-quantum encrypted virtual drive");
+    println!();
+    println!("Usage:");
+    println!("  fuse-vault init                create keys and the vault_store folder");
+    println!("  fuse-vault mount <folder>      mount the vault on a folder");
+    println!("  fuse-vault unmount <folder>    unmount the vault");
+    println!("  fuse-vault list                show the files stored in the vault");
+    println!("  fuse-vault status              show keys, files and mount status");
+    println!("  fuse-vault help                show this message");
+}
+
+// init: keys aur vault_store folder banata hai (jo pehle se hain unhe chhedta nahi)
+fn cmd_init() {
+    let home = home_dir();
+    let store_dir = store_path();
     fs::create_dir_all(&store_dir).expect("vault_store folder nahi bana");
+
+    let key_existed = home.join(".quantumvault_key").exists();
+    let sig_existed = home.join(".quantumvault_sig_pk").exists()
+        && home.join(".quantumvault_sig_sk").exists();
+
+    let _key = load_or_create_key();
+    let (_pk, _sk) = load_or_create_sig_keys();
+
+    println!("Vault ready.");
+    println!(
+        "  encryption key : {}",
+        if key_existed { "already existed" } else { "created" }
+    );
+    println!(
+        "  signing keys   : {}",
+        if sig_existed { "already existed" } else { "created" }
+    );
+    println!("  stored files   : {}", store_dir.display());
+    println!();
+    println!("Never delete the key files in your home folder (.quantumvault_*).");
+    println!("Without them the stored files cannot be opened or verified.");
+}
+
+// vault ko ek folder par chalu karta hai (jab tak chalta hai, terminal busy rehta hai)
+fn cmd_mount(mountpoint: &str) {
+    let store_dir = store_path();
+    fs::create_dir_all(&store_dir).expect("vault_store folder nahi bana");
+    fs::create_dir_all(mountpoint).expect("mount folder nahi bana");
 
     let key = load_or_create_key();
     let (sig_pk, sig_sk) = load_or_create_sig_keys();
@@ -372,6 +420,128 @@ fn main() {
     let options = vec![MountOption::FSName("quantumvault".to_string())];
     let mut vault = VaultFS::new(key, sig_pk, sig_sk, store_dir);
     vault.load_existing();
+    println!("Vault mounted on {} (press Ctrl+C or run unmount to stop)", mountpoint);
     // Unmount hone par vault drop hota hai, aur dono secret keys zero ho jaati hain
     fuser::mount2(vault, mountpoint, &options).unwrap();
+}
+
+// vault band karta hai (fusermount3 ko bulata hai)
+fn cmd_unmount(mountpoint: &str) {
+    match std::process::Command::new("fusermount3").arg("-u").arg(mountpoint).status() {
+        Ok(s) if s.success() => println!("Unmounted {}", mountpoint),
+        Ok(_) => eprintln!(
+            "Unmount nahi hua. Ya to {} mount nahi hai, ya aap uske andar khade ho (cd ~ karo).",
+            mountpoint
+        ),
+        Err(e) => eprintln!("fusermount3 chal nahi paya: {}", e),
+    }
+}
+
+// vault_store ki files ki list (bina keys ke, kyunki decrypt nahi karta)
+fn cmd_list() {
+    let store = store_path();
+    let entries = match fs::read_dir(&store) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("vault_store nahi padh paya: {} (pehle init chalao)", e);
+            return;
+        }
+    };
+    let mut rows: Vec<(String, u64, bool)> = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if let Some(name) = fname.strip_suffix(".enc") {
+            let stored = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let size = stored.saturating_sub(crypto::OVERHEAD as u64);
+            let signed = store.join(format!("{}.sig", name)).exists();
+            rows.push((name.to_string(), size, signed));
+        }
+    }
+    rows.sort();
+    if rows.is_empty() {
+        println!("vault_store is empty.");
+        return;
+    }
+    println!("{:<30} {:>12}  {}", "NAME", "SIZE (bytes)", "SIGNED");
+    for (name, size, signed) in rows {
+        println!("{:<30} {:>12}  {}", name, size, if signed { "yes" } else { "NO" });
+    }
+}
+
+fn found(p: &PathBuf) -> &'static str {
+    if p.exists() { "found" } else { "MISSING" }
+}
+
+// status: keys, files aur mount ki halat
+fn cmd_status() {
+    let home = home_dir();
+    let store = store_path();
+    println!("QuantumVault status");
+    println!("  encryption key : {}", found(&home.join(".quantumvault_key")));
+    println!("  signing public : {}", found(&home.join(".quantumvault_sig_pk")));
+    println!("  signing secret : {}", found(&home.join(".quantumvault_sig_sk")));
+
+    let mut enc_count = 0;
+    let mut sig_count = 0;
+    if let Ok(entries) = fs::read_dir(&store) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.ends_with(".enc") {
+                enc_count += 1;
+            } else if fname.ends_with(".sig") {
+                sig_count += 1;
+            }
+        }
+        println!("  stored files   : {} encrypted, {} signatures", enc_count, sig_count);
+    } else {
+        println!("  stored files   : vault_store not found (run init)");
+    }
+
+    let mut mounted: Vec<String> = Vec::new();
+    if let Ok(text) = fs::read_to_string("/proc/mounts") {
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            if parts.next() == Some("quantumvault") {
+                if let Some(path) = parts.next() {
+                    mounted.push(path.to_string());
+                }
+            }
+        }
+    }
+    if mounted.is_empty() {
+        println!("  mounted        : no");
+    } else {
+        println!("  mounted        : yes, on {}", mounted.join(", "));
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(|s| s.as_str()) {
+        Some("init") => cmd_init(),
+        Some("mount") => match args.get(1) {
+            Some(path) => cmd_mount(path),
+            None => {
+                eprintln!("mount ko folder chahiye, jaise: fuse-vault mount /tmp/vault_mount");
+                std::process::exit(1);
+            }
+        },
+        Some("unmount") => match args.get(1) {
+            Some(path) => cmd_unmount(path),
+            None => {
+                eprintln!("unmount ko folder chahiye, jaise: fuse-vault unmount /tmp/vault_mount");
+                std::process::exit(1);
+            }
+        },
+        Some("list") => cmd_list(),
+        Some("status") => cmd_status(),
+        Some("help") | Some("--help") | Some("-h") | None => print_help(),
+        // Purana tareeka: seedha folder ka path dena (jaise /tmp/vault_mount)
+        Some(path) if path.contains('/') => cmd_mount(path),
+        Some(other) => {
+            eprintln!("Ye command nahi pehchani: {}", other);
+            print_help();
+            std::process::exit(1);
+        }
+    }
 }
