@@ -55,6 +55,16 @@ cd fuse-vault
 cargo test
 cargo build
 ```
+## Command-line tool
+
+```
+cd fuse-vault
+cargo run -- init                    # create keys and the vault_store folder
+cargo run -- mount /tmp/vault_mount  # mount the vault (keeps running)
+cargo run -- status                  # keys, stored files, mount status
+cargo run -- list                    # show stored files
+cargo run -- unmount /tmp/vault_mount
+```
 
 ## Run
 
@@ -101,10 +111,10 @@ Done:
 - Decryption of stored files at startup, and tampered files are rejected
 - ML-DSA digital signatures: every stored file is signed, and the vault rejects files with a missing or wrong signature
 - Encryption key and signing secret key are locked in RAM (mlock) and wiped when the vault stops
+- Command-line tool with init, mount, unmount, list and status commands
 
 Planned:
 - Real key management using Kyber instead of the temporary key file
-- Command-line tool to create the vault and keys
 
 
 ## Known limitations
