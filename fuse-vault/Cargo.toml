@@ -8,6 +8,7 @@ edition = "2021"
 [dependencies]
 fuser = { version = "0.15", default-features = false }
 libc = "0.2"
+rpassword = "7.3.1"
 
 [build-dependencies]
 cc = "1.12.0"

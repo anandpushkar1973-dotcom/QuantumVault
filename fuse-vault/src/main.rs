@@ -4,6 +4,8 @@ mod crypto;
 mod secure;
 #[allow(dead_code)]
 mod signature;
+#[allow(dead_code)]
+mod keystore;
 
 use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData,
@@ -306,49 +308,9 @@ impl Filesystem for VaultFS {
     }
 }
 
-// Encryption key: ~/.quantumvault_key se leta hai, nahi hai to random bana deta hai.
-// Key seedha SecretBytes mein jaati hai, taaki extra copy na bache.
-fn load_or_create_key() -> SecretBytes {
-    let home = std::env::var("HOME").expect("HOME folder nahi mila");
-    let path = PathBuf::from(home).join(".quantumvault_key");
-    if path.exists() {
-        let bytes = fs::read(&path).expect("key file padh nahi paya");
-        if bytes.len() != crypto::KEY_LEN {
-            panic!("key file ki length galat hai");
-        }
-        SecretBytes::from_vec(bytes)
-    } else {
-        let mut key = vec![0u8; crypto::KEY_LEN];
-        fs::File::open("/dev/urandom")
-            .expect("/dev/urandom nahi khula")
-            .read_exact(&mut key)
-            .expect("random bytes nahi mile");
-        fs::write(&path, &key).expect("key file likh nahi paya");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .expect("key file ki permission set nahi hui");
-        SecretBytes::from_vec(key)
-    }
-}
-
-// Signing keys: ~/.quantumvault_sig_pk aur ~/.quantumvault_sig_sk se leta hai,
-// nahi hain to naya keypair bana deta hai. Secret key SecretBytes mein jaati hai.
-fn load_or_create_sig_keys() -> (Vec<u8>, SecretBytes) {
-    let home = std::env::var("HOME").expect("HOME folder nahi mila");
-    let pk_path = PathBuf::from(&home).join(".quantumvault_sig_pk");
-    let sk_path = PathBuf::from(&home).join(".quantumvault_sig_sk");
-    if pk_path.exists() && sk_path.exists() {
-        let pk = fs::read(&pk_path).expect("sig public key padh nahi paya");
-        let sk = fs::read(&sk_path).expect("sig secret key padh nahi paya");
-        return (pk, SecretBytes::from_vec(sk));
-    }
-    let (pk, sk) = signature::keypair().expect("signature keypair nahi bana");
-    fs::write(&pk_path, &pk).expect("sig public key likh nahi paya");
-    fs::write(&sk_path, &sk).expect("sig secret key likh nahi paya");
-    fs::set_permissions(&sk_path, fs::Permissions::from_mode(0o600))
-        .expect("sig secret key ki permission set nahi hui");
-    fs::set_permissions(&pk_path, fs::Permissions::from_mode(0o644))
-        .expect("sig public key ki permission set nahi hui");
-    (pk, SecretBytes::from_vec(sk))
+fn fail(msg: &str) -> ! {
+    eprintln!("{}", msg);
+    std::process::exit(1)
 }
 
 fn home_dir() -> PathBuf {
@@ -359,54 +321,130 @@ fn store_path() -> PathBuf {
     home_dir().join("vault_store")
 }
 
+fn keystore_path() -> PathBuf {
+    home_dir().join(".quantumvault_keystore")
+}
+
+fn sig_pk_path() -> PathBuf {
+    home_dir().join(".quantumvault_sig_pk")
+}
+
+// Password type karwata hai (screen par dikhta nahi) aur seedha SecretBytes mein rakhta hai
+fn read_password(prompt: &str) -> SecretBytes {
+    let pw = rpassword::prompt_password(prompt).expect("password padh nahi paya");
+    SecretBytes::from_vec(pw.into_bytes())
+}
+
+// Keystore ko password se kholta hai. Return: (encryption key, signing public key, signing secret key)
+fn load_keys() -> Result<(SecretBytes, Vec<u8>, SecretBytes), String> {
+    let file = fs::read(keystore_path())
+        .map_err(|_| "keystore nahi mila. Pehle 'fuse-vault init' chalao.".to_string())?;
+    let pk = fs::read(sig_pk_path())
+        .map_err(|_| "signing public key nahi mili. Pehle 'fuse-vault init' chalao.".to_string())?;
+    let pw = read_password("Master password: ");
+    let (key, sk) = keystore::open(pw.as_slice(), &file)?;
+    Ok((key, pk, sk))
+}
+
 fn print_help() {
     println!("QuantumVault: post-quantum encrypted virtual drive");
     println!();
     println!("Usage:");
-    println!("  fuse-vault init                create keys and the vault_store folder");
-    println!("  fuse-vault mount <folder>      mount the vault on a folder");
+    println!("  fuse-vault init                set a master password and create/protect the keys");
+    println!("  fuse-vault mount <folder>      mount the vault (asks for the password)");
     println!("  fuse-vault unmount <folder>    unmount the vault");
     println!("  fuse-vault list                show the files stored in the vault");
     println!("  fuse-vault status              show keys, files and mount status");
     println!("  fuse-vault help                show this message");
 }
 
-// init: keys aur vault_store folder banata hai (jo pehle se hain unhe chhedta nahi)
+// init: master password set karta hai. Purani plain key files ho to unhe keystore mein le aata hai.
 fn cmd_init() {
     let home = home_dir();
     let store_dir = store_path();
     fs::create_dir_all(&store_dir).expect("vault_store folder nahi bana");
 
-    let key_existed = home.join(".quantumvault_key").exists();
-    let sig_existed = home.join(".quantumvault_sig_pk").exists()
-        && home.join(".quantumvault_sig_sk").exists();
+    let ks_path = keystore_path();
+    if ks_path.exists() {
+        println!("Vault is already set up (keystore found). Nothing to do.");
+        return;
+    }
 
-    let _key = load_or_create_key();
-    let (_pk, _sk) = load_or_create_sig_keys();
+    let old_key = home.join(".quantumvault_key");
+    let old_sk = home.join(".quantumvault_sig_sk");
+    let pk_path = sig_pk_path();
+    let migrate = old_key.exists() && old_sk.exists() && pk_path.exists();
 
-    println!("Vault ready.");
-    println!(
-        "  encryption key : {}",
-        if key_existed { "already existed" } else { "created" }
-    );
-    println!(
-        "  signing keys   : {}",
-        if sig_existed { "already existed" } else { "created" }
-    );
-    println!("  stored files   : {}", store_dir.display());
+    // Adhuri halat (kuch files hain, kuch nahi) mein aage mat badho
+    if !migrate && (old_key.exists() || old_sk.exists() || pk_path.exists()) {
+        fail("Key files adhuri hain (kuch hain, kuch nahi). Pehle ~/key_backup se files wapas rakho.");
+    }
+
+    let (enc_key, sig_sk) = if migrate {
+        let k = fs::read(&old_key).unwrap_or_else(|e| fail(&format!("old key padh nahi paya: {}", e)));
+        if k.len() != crypto::KEY_LEN {
+            fail("old key file ki length galat hai");
+        }
+        let s = fs::read(&old_sk).unwrap_or_else(|e| fail(&format!("old signing key padh nahi paya: {}", e)));
+        (SecretBytes::from_vec(k), SecretBytes::from_vec(s))
+    } else {
+        let mut k = vec![0u8; crypto::KEY_LEN];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut k))
+            .unwrap_or_else(|e| fail(&format!("random bytes nahi mile: {}", e)));
+        let (pk, sk) = signature::keypair().unwrap_or_else(|e| fail(&e));
+        fs::write(&pk_path, &pk).unwrap_or_else(|e| fail(&format!("public key likh nahi paya: {}", e)));
+        fs::set_permissions(&pk_path, fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| fail(&e.to_string()));
+        (SecretBytes::from_vec(k), SecretBytes::from_vec(sk))
+    };
+
+    let p1 = read_password("Choose a master password (at least 8 characters): ");
+    if p1.len() < 8 {
+        fail("Password bahut chhota hai (kam se kam 8 characters).");
+    }
+    let p2 = read_password("Repeat the password: ");
+    if p1.as_slice() != p2.as_slice() {
+        fail("Dono passwords match nahi hue. Dobara 'init' chalao.");
+    }
+
+    println!("Locking the keys (this takes a moment)...");
+    let blob = keystore::create(p1.as_slice(), enc_key.as_slice(), sig_sk.as_slice(), keystore::DEFAULT_ITERATIONS)
+        .unwrap_or_else(|e| fail(&e));
+    fs::write(&ks_path, &blob).unwrap_or_else(|e| fail(&format!("keystore likh nahi paya: {}", e)));
+    fs::set_permissions(&ks_path, fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| fail(&e.to_string()));
+
+    // Hatane se pehle verify karo ki keystore wapas sahi khulta hai
+    let saved = fs::read(&ks_path).unwrap_or_else(|e| fail(&e.to_string()));
+    match keystore::open(p1.as_slice(), &saved) {
+        Ok((k, s)) if k.as_slice() == enc_key.as_slice() && s.as_slice() == sig_sk.as_slice() => {}
+        _ => {
+            let _ = fs::remove_file(&ks_path);
+            fail("Keystore verify nahi hua. Kuch hataya nahi gaya. Dobara try karo.");
+        }
+    }
+
+    if migrate {
+        let _ = fs::remove_file(&old_key);
+        let _ = fs::remove_file(&old_sk);
+        println!("Old plain key files were moved into the keystore and removed.");
+    }
+
+    println!("Vault ready. Keys are now protected by your master password.");
+    println!("  keystore     : {}", ks_path.display());
+    println!("  stored files : {}", store_dir.display());
     println!();
-    println!("Never delete the key files in your home folder (.quantumvault_*).");
-    println!("Without them the stored files cannot be opened or verified.");
+    println!("If you forget the password, the stored files can NEVER be opened again.");
 }
 
 // vault ko ek folder par chalu karta hai (jab tak chalta hai, terminal busy rehta hai)
 fn cmd_mount(mountpoint: &str) {
     let store_dir = store_path();
     fs::create_dir_all(&store_dir).expect("vault_store folder nahi bana");
-    fs::create_dir_all(mountpoint).expect("mount folder nahi bana");
 
-    let key = load_or_create_key();
-    let (sig_pk, sig_sk) = load_or_create_sig_keys();
+    let (key, sig_pk, sig_sk) = load_keys().unwrap_or_else(|e| fail(&e));
+    fs::create_dir_all(mountpoint).expect("mount folder nahi bana");
 
     println!(
         "keys locked in RAM: encryption key = {}, signing key = {}",
@@ -437,7 +475,7 @@ fn cmd_unmount(mountpoint: &str) {
     }
 }
 
-// vault_store ki files ki list (bina keys ke, kyunki decrypt nahi karta)
+// vault_store ki files ki list (bina password ke, kyunki decrypt nahi karta)
 fn cmd_list() {
     let store = store_path();
     let entries = match fs::read_dir(&store) {
@@ -477,13 +515,15 @@ fn cmd_status() {
     let home = home_dir();
     let store = store_path();
     println!("QuantumVault status");
-    println!("  encryption key : {}", found(&home.join(".quantumvault_key")));
-    println!("  signing public : {}", found(&home.join(".quantumvault_sig_pk")));
-    println!("  signing secret : {}", found(&home.join(".quantumvault_sig_sk")));
+    println!("  keystore (password-protected) : {}", found(&keystore_path()));
+    println!("  signing public key            : {}", found(&sig_pk_path()));
+    if home.join(".quantumvault_key").exists() || home.join(".quantumvault_sig_sk").exists() {
+        println!("  WARNING: old plain key files still exist. Run 'init' to protect them.");
+    }
 
-    let mut enc_count = 0;
-    let mut sig_count = 0;
     if let Ok(entries) = fs::read_dir(&store) {
+        let mut enc_count = 0;
+        let mut sig_count = 0;
         for entry in entries.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
             if fname.ends_with(".enc") {
@@ -492,9 +532,9 @@ fn cmd_status() {
                 sig_count += 1;
             }
         }
-        println!("  stored files   : {} encrypted, {} signatures", enc_count, sig_count);
+        println!("  stored files                  : {} encrypted, {} signatures", enc_count, sig_count);
     } else {
-        println!("  stored files   : vault_store not found (run init)");
+        println!("  stored files                  : vault_store not found (run init)");
     }
 
     let mut mounted: Vec<String> = Vec::new();
@@ -509,9 +549,9 @@ fn cmd_status() {
         }
     }
     if mounted.is_empty() {
-        println!("  mounted        : no");
+        println!("  mounted                       : no");
     } else {
-        println!("  mounted        : yes, on {}", mounted.join(", "));
+        println!("  mounted                       : yes, on {}", mounted.join(", "));
     }
 }
 
@@ -521,17 +561,11 @@ fn main() {
         Some("init") => cmd_init(),
         Some("mount") => match args.get(1) {
             Some(path) => cmd_mount(path),
-            None => {
-                eprintln!("mount ko folder chahiye, jaise: fuse-vault mount /tmp/vault_mount");
-                std::process::exit(1);
-            }
+            None => fail("mount ko folder chahiye, jaise: fuse-vault mount /tmp/vault_mount"),
         },
         Some("unmount") => match args.get(1) {
             Some(path) => cmd_unmount(path),
-            None => {
-                eprintln!("unmount ko folder chahiye, jaise: fuse-vault unmount /tmp/vault_mount");
-                std::process::exit(1);
-            }
+            None => fail("unmount ko folder chahiye, jaise: fuse-vault unmount /tmp/vault_mount"),
         },
         Some("list") => cmd_list(),
         Some("status") => cmd_status(),
