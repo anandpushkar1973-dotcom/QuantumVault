@@ -112,6 +112,7 @@ Done:
 - ML-DSA digital signatures: every stored file is signed, and the vault rejects files with a missing or wrong signature
 - Encryption key and signing secret key are locked in RAM (mlock) and wiped when the vault stops
 - Command-line tool with init, mount, unmount, list and status commands
+- Master password: encryption and signing secret keys are stored in a keystore protected with PBKDF2-HMAC-SHA256 and AES-256-GCM
 
 Planned:
 - Real key management using Kyber instead of the temporary key file
@@ -124,4 +125,5 @@ Planned:
 - File names are not encrypted, only the contents.
 - Only one flat folder is supported (no subfolders yet).
 - Decrypted file contents in RAM are not locked or wiped, only the keys are
-- The key files are stored unencrypted in the home folder (permission 600)
+- PBKDF2 is not memory-hard, so a strong password is important (Argon2 would be better)
+- If the master password is forgotten, stored files cannot be recovered
