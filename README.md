@@ -66,6 +66,8 @@ cargo run -- list                    # show stored files
 cargo run -- unmount /tmp/vault_mount
 ```
 
+cargo run -- upgrade                 # move an old keystore to Kyber key management
+
 ## Run
 
 Terminal 1 (keep it running):
@@ -113,9 +115,10 @@ Done:
 - Encryption key and signing secret key are locked in RAM (mlock) and wiped when the vault stops
 - Command-line tool with init, mount, unmount, list and status commands
 - Master password: encryption and signing secret keys are stored in a keystore protected with PBKDF2-HMAC-SHA256 and AES-256-GCM
+- Kyber (ML-KEM-768) key management: the data key is wrapped with a Kyber shared secret, and the Kyber secret key lives in the password-protected keystore
 
 Planned:
-- Real key management using Kyber instead of the temporary key file
+
 
 
 ## Known limitations
