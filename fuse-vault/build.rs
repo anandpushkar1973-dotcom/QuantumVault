@@ -5,6 +5,7 @@ fn main() {
         .file("../crypto/vault_sign.c")
         .file("../crypto/vault_secure.c")
         .file("../crypto/vault_kdf.c")
+        .file("../crypto/vault_kem.c")
         .include("../crypto")
         .compile("vault_crypto");
 
@@ -24,4 +25,6 @@ fn main() {
     println!("cargo:rerun-if-changed=../crypto/vault_secure.h");
     println!("cargo:rerun-if-changed=../crypto/vault_kdf.c");
     println!("cargo:rerun-if-changed=../crypto/vault_kdf.h");
+    println!("cargo:rerun-if-changed=../crypto/vault_kem.c");
+    println!("cargo:rerun-if-changed=../crypto/vault_kem.h");
 }

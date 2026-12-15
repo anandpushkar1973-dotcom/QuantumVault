@@ -6,6 +6,8 @@ mod secure;
 mod signature;
 #[allow(dead_code)]
 mod keystore;
+#[allow(dead_code)]
+mod kem;
 
 use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData,
@@ -329,28 +331,71 @@ fn sig_pk_path() -> PathBuf {
     home_dir().join(".quantumvault_sig_pk")
 }
 
+fn wrapped_path() -> PathBuf {
+    home_dir().join(".quantumvault_wrapped")
+}
+
+// File likhta hai aur uski permission set karta hai
+fn write_file(path: &PathBuf, data: &[u8], mode: u32) {
+    fs::write(path, data)
+        .unwrap_or_else(|e| fail(&format!("{} likh nahi paya: {}", path.display(), e)));
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .unwrap_or_else(|e| fail(&e.to_string()));
+}
+
 // Password type karwata hai (screen par dikhta nahi) aur seedha SecretBytes mein rakhta hai
 fn read_password(prompt: &str) -> SecretBytes {
     let pw = rpassword::prompt_password(prompt).expect("password padh nahi paya");
     SecretBytes::from_vec(pw.into_bytes())
 }
 
-// Keystore ko password se kholta hai. Return: (encryption key, signing public key, signing secret key)
+// Keystore ka format: Some(1) purana, Some(2) Kyber wala
+fn keystore_format() -> Option<u8> {
+    let f = fs::read(keystore_path()).ok()?;
+    keystore::format_of(&f)
+}
+
+// Check karta hai ki naya keystore aur wrapped file milkar wahi data key wapas dete hain
+fn verify_keys(password: &[u8], keystore_bytes: &[u8], wrapped: &[u8], expected_key: &[u8]) -> bool {
+    match keystore::open_v2(password, keystore_bytes) {
+        Ok((kem_sk, _sig_sk)) => match kem::unwrap_data_key(kem_sk.as_slice(), wrapped) {
+            Ok(k) => k.as_slice() == expected_key,
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
+// Keys kholta hai: password se Kyber secret key, phir Kyber se data key.
+// Return: (data key, signing public key, signing secret key)
 fn load_keys() -> Result<(SecretBytes, Vec<u8>, SecretBytes), String> {
     let file = fs::read(keystore_path())
         .map_err(|_| "keystore nahi mila. Pehle 'fuse-vault init' chalao.".to_string())?;
+    match keystore::format_of(&file) {
+        Some(2) => {}
+        Some(1) => {
+            return Err(
+                "Ye purane format ka keystore hai. Pehle 'fuse-vault upgrade' chalao.".to_string(),
+            )
+        }
+        _ => return Err("keystore file kharab hai ya galat format ka hai".to_string()),
+    }
     let pk = fs::read(sig_pk_path())
         .map_err(|_| "signing public key nahi mili. Pehle 'fuse-vault init' chalao.".to_string())?;
+    let wrapped = fs::read(wrapped_path())
+        .map_err(|_| "wrapped key file nahi mili (.quantumvault_wrapped).".to_string())?;
     let pw = read_password("Master password: ");
-    let (key, sk) = keystore::open(pw.as_slice(), &file)?;
-    Ok((key, pk, sk))
+    let (kem_sk, sig_sk) = keystore::open_v2(pw.as_slice(), &file)?;
+    let data_key = kem::unwrap_data_key(kem_sk.as_slice(), &wrapped)?;
+    Ok((data_key, pk, sig_sk))
 }
 
 fn print_help() {
     println!("QuantumVault: post-quantum encrypted virtual drive");
     println!();
     println!("Usage:");
-    println!("  fuse-vault init                set a master password and create/protect the keys");
+    println!("  fuse-vault init                set a master password and create all keys");
+    println!("  fuse-vault upgrade             move an old keystore to Kyber key management");
     println!("  fuse-vault mount <folder>      mount the vault (asks for the password)");
     println!("  fuse-vault unmount <folder>    unmount the vault");
     println!("  fuse-vault list                show the files stored in the vault");
@@ -358,46 +403,24 @@ fn print_help() {
     println!("  fuse-vault help                show this message");
 }
 
-// init: master password set karta hai. Purani plain key files ho to unhe keystore mein le aata hai.
+// init: bilkul naya vault banata hai (data key, signing keys, Kyber keys, password)
 fn cmd_init() {
-    let home = home_dir();
     let store_dir = store_path();
     fs::create_dir_all(&store_dir).expect("vault_store folder nahi bana");
 
-    let ks_path = keystore_path();
-    if ks_path.exists() {
-        println!("Vault is already set up (keystore found). Nothing to do.");
+    if keystore_path().exists() {
+        match keystore_format() {
+            Some(2) => println!("Vault is already set up (Kyber-protected keystore). Nothing to do."),
+            Some(1) => println!("Vault has an old-format keystore. Run 'fuse-vault upgrade'."),
+            _ => println!("A keystore file exists but looks damaged."),
+        }
         return;
     }
 
-    let old_key = home.join(".quantumvault_key");
-    let old_sk = home.join(".quantumvault_sig_sk");
-    let pk_path = sig_pk_path();
-    let migrate = old_key.exists() && old_sk.exists() && pk_path.exists();
-
-    // Adhuri halat (kuch files hain, kuch nahi) mein aage mat badho
-    if !migrate && (old_key.exists() || old_sk.exists() || pk_path.exists()) {
-        fail("Key files adhuri hain (kuch hain, kuch nahi). Pehle ~/key_backup se files wapas rakho.");
+    let home = home_dir();
+    if home.join(".quantumvault_key").exists() || home.join(".quantumvault_sig_sk").exists() {
+        fail("Purani plain key files mili hain. Unhe pehle kisi safe jagah move karo, phir init chalao.");
     }
-
-    let (enc_key, sig_sk) = if migrate {
-        let k = fs::read(&old_key).unwrap_or_else(|e| fail(&format!("old key padh nahi paya: {}", e)));
-        if k.len() != crypto::KEY_LEN {
-            fail("old key file ki length galat hai");
-        }
-        let s = fs::read(&old_sk).unwrap_or_else(|e| fail(&format!("old signing key padh nahi paya: {}", e)));
-        (SecretBytes::from_vec(k), SecretBytes::from_vec(s))
-    } else {
-        let mut k = vec![0u8; crypto::KEY_LEN];
-        fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut k))
-            .unwrap_or_else(|e| fail(&format!("random bytes nahi mile: {}", e)));
-        let (pk, sk) = signature::keypair().unwrap_or_else(|e| fail(&e));
-        fs::write(&pk_path, &pk).unwrap_or_else(|e| fail(&format!("public key likh nahi paya: {}", e)));
-        fs::set_permissions(&pk_path, fs::Permissions::from_mode(0o644))
-            .unwrap_or_else(|e| fail(&e.to_string()));
-        (SecretBytes::from_vec(k), SecretBytes::from_vec(sk))
-    };
 
     let p1 = read_password("Choose a master password (at least 8 characters): ");
     if p1.len() < 8 {
@@ -408,34 +431,88 @@ fn cmd_init() {
         fail("Dono passwords match nahi hue. Dobara 'init' chalao.");
     }
 
+    // Data key (random), signing keys aur Kyber keys
+    let mut dk = vec![0u8; crypto::KEY_LEN];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut dk))
+        .unwrap_or_else(|e| fail(&format!("random bytes nahi mile: {}", e)));
+    let data_key = SecretBytes::from_vec(dk);
+    let (sig_pk, sig_sk_raw) = signature::keypair().unwrap_or_else(|e| fail(&e));
+    let sig_sk = SecretBytes::from_vec(sig_sk_raw);
+    let (kem_pk, kem_sk) = kem::keypair().unwrap_or_else(|e| fail(&e));
+
+    let wrapped = kem::wrap_data_key(&kem_pk, data_key.as_slice()).unwrap_or_else(|e| fail(&e));
+
     println!("Locking the keys (this takes a moment)...");
-    let blob = keystore::create(p1.as_slice(), enc_key.as_slice(), sig_sk.as_slice(), keystore::DEFAULT_ITERATIONS)
-        .unwrap_or_else(|e| fail(&e));
-    fs::write(&ks_path, &blob).unwrap_or_else(|e| fail(&format!("keystore likh nahi paya: {}", e)));
-    fs::set_permissions(&ks_path, fs::Permissions::from_mode(0o600))
-        .unwrap_or_else(|e| fail(&e.to_string()));
+    let ks = keystore::create_v2(
+        p1.as_slice(),
+        kem_sk.as_slice(),
+        sig_sk.as_slice(),
+        keystore::DEFAULT_ITERATIONS,
+    )
+    .unwrap_or_else(|e| fail(&e));
 
-    // Hatane se pehle verify karo ki keystore wapas sahi khulta hai
-    let saved = fs::read(&ks_path).unwrap_or_else(|e| fail(&e.to_string()));
-    match keystore::open(p1.as_slice(), &saved) {
-        Ok((k, s)) if k.as_slice() == enc_key.as_slice() && s.as_slice() == sig_sk.as_slice() => {}
-        _ => {
-            let _ = fs::remove_file(&ks_path);
-            fail("Keystore verify nahi hua. Kuch hataya nahi gaya. Dobara try karo.");
-        }
+    if !verify_keys(p1.as_slice(), &ks, &wrapped, data_key.as_slice()) {
+        fail("Keys verify nahi hui. Kuch save nahi kiya gaya. Dobara try karo.");
     }
 
-    if migrate {
-        let _ = fs::remove_file(&old_key);
-        let _ = fs::remove_file(&old_sk);
-        println!("Old plain key files were moved into the keystore and removed.");
-    }
+    write_file(&sig_pk_path(), &sig_pk, 0o644);
+    write_file(&wrapped_path(), &wrapped, 0o600);
+    write_file(&keystore_path(), &ks, 0o600);
 
-    println!("Vault ready. Keys are now protected by your master password.");
-    println!("  keystore     : {}", ks_path.display());
+    println!("Vault ready.");
+    println!("  keystore     : {}", keystore_path().display());
+    println!("  wrapped key  : {}", wrapped_path().display());
     println!("  stored files : {}", store_dir.display());
     println!();
     println!("If you forget the password, the stored files can NEVER be opened again.");
+}
+
+// upgrade: purane keystore ko Kyber wale naye format mein badalta hai.
+// Data key wahi rehti hai, isliye purani files khulti rehti hain.
+fn cmd_upgrade() {
+    let ks_path = keystore_path();
+    let file = fs::read(&ks_path)
+        .unwrap_or_else(|_| fail("keystore nahi mila. Pehle 'fuse-vault init' chalao."));
+    match keystore::format_of(&file) {
+        Some(2) => {
+            println!("Keystore is already in the new Kyber format. Nothing to do.");
+            return;
+        }
+        Some(1) => {}
+        _ => fail("keystore file kharab hai ya galat format ka hai."),
+    }
+
+    let pw = read_password("Master password: ");
+    let (data_key, sig_sk) = keystore::open(pw.as_slice(), &file).unwrap_or_else(|e| fail(&e));
+
+    let (kem_pk, kem_sk) = kem::keypair().unwrap_or_else(|e| fail(&e));
+    let wrapped = kem::wrap_data_key(&kem_pk, data_key.as_slice()).unwrap_or_else(|e| fail(&e));
+
+    println!("Locking the keys with Kyber (this takes a moment)...");
+    let new_ks = keystore::create_v2(
+        pw.as_slice(),
+        kem_sk.as_slice(),
+        sig_sk.as_slice(),
+        keystore::DEFAULT_ITERATIONS,
+    )
+    .unwrap_or_else(|e| fail(&e));
+
+    if !verify_keys(pw.as_slice(), &new_ks, &wrapped, data_key.as_slice()) {
+        fail("Naya keystore verify nahi hua. Kuch badla nahi gaya.");
+    }
+
+    // Pehle purane keystore ka backup, phir naye files likho
+    let bak = home_dir().join(".quantumvault_keystore.v1.bak");
+    write_file(&bak, &file, 0o600);
+    write_file(&wrapped_path(), &wrapped, 0o600);
+    let tmp = home_dir().join(".quantumvault_keystore.new");
+    write_file(&tmp, &new_ks, 0o600);
+    fs::rename(&tmp, &ks_path).unwrap_or_else(|e| fail(&format!("keystore badal nahi paya: {}", e)));
+
+    println!("Upgrade done. The data key is now protected through Kyber.");
+    println!("Old keystore backup: {}", bak.display());
+    println!("Delete the backup after you have tested 'mount' once.");
 }
 
 // vault ko ek folder par chalu karta hai (jab tak chalta hai, terminal busy rehta hai)
@@ -516,9 +593,15 @@ fn cmd_status() {
     let store = store_path();
     println!("QuantumVault status");
     println!("  keystore (password-protected) : {}", found(&keystore_path()));
+    match keystore_format() {
+        Some(2) => println!("  key management                : Kyber (ML-KEM-768)"),
+        Some(1) => println!("  key management                : old format, run 'upgrade'"),
+        _ => println!("  key management                : unknown"),
+    }
+    println!("  wrapped data key              : {}", found(&wrapped_path()));
     println!("  signing public key            : {}", found(&sig_pk_path()));
     if home.join(".quantumvault_key").exists() || home.join(".quantumvault_sig_sk").exists() {
-        println!("  WARNING: old plain key files still exist. Run 'init' to protect them.");
+        println!("  WARNING: old plain key files still exist.");
     }
 
     if let Ok(entries) = fs::read_dir(&store) {
@@ -559,6 +642,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("init") => cmd_init(),
+        Some("upgrade") => cmd_upgrade(),
         Some("mount") => match args.get(1) {
             Some(path) => cmd_mount(path),
             None => fail("mount ko folder chahiye, jaise: fuse-vault mount /tmp/vault_mount"),

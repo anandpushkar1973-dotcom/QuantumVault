@@ -14,3 +14,4 @@ crypto/test_secure
 crypto/test_secure
 crypto/test_secure
 crypto/test_kdf
+crypto/test_kem
